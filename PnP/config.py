@@ -81,6 +81,8 @@ CAMERA_CAPTURE_DELAY_US = 0  # 待实测；采集起止中点只是曝光时刻�
 
 DEBUG_MODE = 1              # 0不画；1只中心十字；2增加检测框
 DEBUG_PRINT_INTERVAL_MS = 2000
+CPU_ACTIVE_ENABLE = True       # OpenMV 内核活跃率，终端和板端主日志共用
+CPU_ACTIVE_REPORT_MS = 250     # 终端报告间隔，主日志仍按原有节奏记录
 EXPOSURE_US = 2500
 TARGET_COLOR = "ANY"         # ANY / RED / BLUE
 LIGHT_EXTRACT_MODE = "GRAY"
