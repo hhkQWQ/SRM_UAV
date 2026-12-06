@@ -36,6 +36,8 @@ class VisualServo:
             self.state, self.command, self.yaw = reason,(0.,0.,0.),None
             self.lost_since = self.arrival_since = None
             self.descent_allowed = False
+            if not flight.get("offboard") or not flight.get("armed"):
+                self.generation = None
             return None
         if dt < 0 or dt > 0.25:
             self.command = (0.,0.,0.)
@@ -48,6 +50,7 @@ class VisualServo:
         if flight_generation != self.flight_generation:
             self.flight_generation = flight_generation
             self.command, self.yaw = (0.,0.,0.),None
+            self.generation = None
             self.arrival_since = self.lost_since = None
             self.descent_allowed = False
         if self.yaw is None:
@@ -74,13 +77,29 @@ class VisualServo:
             age = now_ms-measurement_ms
         if age is None or not 0 <= age <= C.MAX_PREDICTION_MS:
             p = None
-        changed = self.generation is not None and track.get("generation") != self.generation
-        if track.get("generation") != self.generation:
-            self.generation = track.get("generation")
+        usable = p is not None and track.get("state") in ("MEASURED","PREDICTED")
+        if usable:
+            self.lost_since = None
+        else:
+            if self.lost_since is None:
+                self.lost_since = now_ms
             self.arrival_since = None
             self.descent_allowed = False
-        if p is not None and track.get("state") in ("MEASURED","PREDICTED"):
-            self.lost_since = None
+            if now_ms-self.lost_since > C.LOST_BRAKE_MS:
+                self.state, self.command = "LOST_RELEASE",(0.,0.,0.)
+                return None
+        if flight.get("ekf_paused"):
+            self.arrival_since = None
+            self.descent_allowed = False
+            self.state, self.command = "EKF_PAUSED",(0.,0.,0.)
+            return self._output()
+        if usable:
+            target_generation = track.get("generation")
+            changed = self.generation is not None and target_generation != self.generation
+            if changed:
+                self.arrival_since = None
+                self.descent_allowed = False
+            self.generation = target_generation
             ex,ey,ez = p[0],p[1],p[2]-C.TARGET_HEIGHT_M
             horizontal_error = hypot2(ex,ey)
             vx,vy = _bounded_xy(C.KP_XY*ex,C.KP_XY*ey,C.MAX_SPEED_XY)
@@ -121,14 +140,6 @@ class VisualServo:
             else:
                 self.state = "ALIGN"
         else:
-            if self.lost_since is None:
-                self.lost_since = now_ms
-            self.arrival_since = None
-            self.descent_allowed = False
-            elapsed = now_ms-self.lost_since
-            if elapsed > C.LOST_BRAKE_MS:
-                self.state, self.command = "LOST_RELEASE",(0.,0.,0.)
-                return None  # 不再发送；由PX4已配置的Offboard丢失处置接管
             desired = (0.,0.,0.)
             self.state = "ACQUIRING" if track.get("state") == "ACQUIRING" else "BRAKING"
         dx,dy = _bounded_xy(desired[0]-self.command[0],desired[1]-self.command[1],C.MAX_ACCEL_XY*dt)
@@ -137,4 +148,5 @@ class VisualServo:
         return self._output()
 
     def _output(self):
-        return {"velocity":self.command,"yaw":self.yaw,"state":self.state}
+        yaw = None if self.state in ("PRIMING","EKF_PAUSED") else self.yaw
+        return {"velocity":self.command,"yaw":yaw,"state":self.state}

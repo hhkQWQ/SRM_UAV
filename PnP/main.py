@@ -307,6 +307,9 @@ def run_metadata():
         'TARGET_HEIGHT_M', 'ARRIVAL_XY_M', 'ARRIVAL_Z_M', 'ARRIVAL_DWELL_MS',
         'KP_XY', 'KP_Z', 'MAX_SPEED_XY', 'MAX_SPEED_Z',
         'MAX_ACCEL_XY', 'MAX_ACCEL_Z', 'CONTROL_INTERVAL_MS', 'LOST_BRAKE_MS',
+        'PRIMING_DURATION_US', 'CONTROL_GAP_US', 'STABLE_SPEED_XY', 'STABLE_SPEED_Z',
+        'RATIO_NORMAL_MAX', 'RATIO_PAUSE_MAX', 'RATIO_BAD_MAX_US', 'RATIO_PAUSE_MAX_US',
+        'RATIO_RECOVER_US', 'RATIO_RECOVER_SAMPLES', 'RATIO_SAMPLE_MAX_US',
     )
     errors = C.readiness_errors()
     if not rotation_valid(C.R_BC):
@@ -325,8 +328,9 @@ def run_metadata():
             ),
         },
         'implementation': 'shared_pnp_cooperative_v3',
-        'clock': 'local unfolded microseconds; remote=local+offset_us',
+        'clock': 'local setpoint time; vision prefers TIMESYNC, then local receive time',
         'log_interval_ms': POSE_LOG_INTERVAL_MS,
+        'offboard_streams': C.OFFBOARD_STREAMS,
         'control_config': {key: getattr(C, key) for key in controls},
         'configured': configured(),
         'config_errors': errors,
@@ -344,7 +348,7 @@ def run_metadata():
                 'SYNC_INTERVAL_MS', 'SYNC_RECOVERY_INTERVAL_MS',
                 'SYNC_MAX_RTT_MS', 'SYNC_MAX_JITTER_US', 'SYNC_MIN_SAMPLES',
                 'SYNC_TIMEOUT_MS', 'SYNC_WINDOW_MS', 'SYNC_WINDOW_SIZE',
-                'SYNC_RESET_US', 'ATTITUDE_EXTRAPOLATE_MS',
+                'SYNC_RESET_US', 'ATTITUDE_EXTRAPOLATE_MS', 'ATTITUDE_WAIT_US',
                 'TELEMETRY_TIMEOUT_MS', 'MAX_TX_AGE_MS',
             )
         },
@@ -415,7 +419,7 @@ def vision_enabled(flight):
     return (
         not C.NAV_ENABLE
         or bool(
-            flight.get("ready") and flight.get("armed")
+            flight.get("connected", flight.get("ready")) and flight.get("armed")
             and flight.get("offboard")
         )
     )
@@ -445,6 +449,18 @@ def process_image(
         service('detect')
     if link:
         q, velocity, alignment, link_generation = link.observation_at(stamp)
+        if service and pair is not None and solver is not None:
+            while (
+                q is None and alignment['attitude_status'].endswith('EXTRAPOLATION_LIMIT')
+                and 0 <= clock.now_us()-stamp < C.ATTITUDE_WAIT_US
+            ):
+                service('attitude_wait')
+                q, velocity, alignment, link_generation = link.observation_at(stamp)
+                if q is None:
+                    if hasattr(time, 'sleep_ms'):
+                        time.sleep_ms(1)
+                    else:
+                        time.sleep(.001)
     else:
         q, velocity, alignment, link_generation = (
             None, None, {'attitude_status': 'NO_LINK'}, None,
@@ -514,7 +530,7 @@ def update_control(track, flight, stamp, now, servo, link):
     ):
         control_track.update(position=None, state='LOST')
     if control_track.get('position') is not None:
-        displacement = link.displacement(stamp, now) if link else None
+        displacement = link.displacement(stamp, now, track.get('_alignment')) if link else None
         if displacement is None:
             control_track.update(position=None, state='LOST')
         else:
@@ -530,7 +546,10 @@ def update_control(track, flight, stamp, now, servo, link):
     output = servo.update(control_track, flight, now // 1000, configured())
     submitted = False
     if link:
-        has_position = control_track.get('position') is not None
+        has_position = (
+            output is not None and servo.state not in ('PRIMING', 'EKF_PAUSED')
+            and control_track.get('position') is not None
+        )
         measurement = control_track.get('measurement_ms')
         link.set_control_source(
             stamp if has_position else None,
@@ -592,7 +611,7 @@ def service_runtime(runtime, clock, servo, link, stage='idle', force=False):
     gate = (
         generation, flight.get('reason'), flight.get('armed'),
         flight.get('offboard'), flight.get('main_mode'),
-        flight.get('sub_mode'),
+        flight.get('sub_mode'), flight.get('ekf_paused'),
     )
     last_control = runtime.get('control_time_us')
     if (
@@ -648,6 +667,15 @@ def run():
     solver = build_solver()
     tracker, servo = TargetTracker(), VisualServo()
     link = FlightLink(clock=clock) if C.LINK_ENABLE else None
+    green_led = None
+    green_on = False
+    if link and C.NAV_ENABLE:
+        try:
+            from pyb import LED
+            green_led = LED(2)
+            green_led.off()
+        except (ImportError, OSError, ValueError):
+            green_led = None
     last_report = clock.now_us()
     logger = PoseCSVLogger(start_us=last_report)
     comm_logger = (
@@ -663,7 +691,16 @@ def run():
     last_maintenance = None
 
     def service(stage='idle', force=False):
+        nonlocal green_on
         service_runtime(runtime, clock, servo, link, stage, force)
+        if green_led:
+            ready = bool(runtime['flight'].get('priming_ready'))
+            if ready != green_on:
+                if ready:
+                    green_led.on()
+                else:
+                    green_led.off()
+                green_on = ready
 
     def maintenance():
         nonlocal last_maintenance, comm_error
@@ -828,6 +865,8 @@ def run():
         try:
             if link:
                 link.cancel_setpoint('PROGRAM_EXIT')
+            if green_led:
+                green_led.off()
         finally:
             if comm_logger:
                 comm_logger.close()

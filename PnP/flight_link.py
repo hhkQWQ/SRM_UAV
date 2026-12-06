@@ -9,8 +9,11 @@ from pose_solver import finite, norm, unit, quaternion_rotation
 
 CRC_EXTRA = {0:50,31:246,32:185,33:104,39:254,40:230,41:28,42:28,
              43:132,44:221,45:232,47:153,51:196,73:38,
-             76:152,77:143,84:143,111:34,230:163,242:104}
+             76:152,77:143,84:143,111:34,230:163,242:104,245:130}
 EVENT_MESSAGES = (33,40,42,47,51,77,242)
+POSITION_MODE, OFFBOARD_MODE = 3, 6
+IN_AIR = 2
+BOOT_WRAP_US = (1 << 32) * 1000
 
 class Clock:
     def __init__(self):
@@ -133,6 +136,7 @@ class FlightLink:
         self.events = []
         self.attitudes,self.velocities = [],[]
         self.estimator = self.offset_us = self.pending_sync = self.boot_ms = None
+        self.local_position = self.landed_state = None
         self.sync_count = 0
         self.queue = []
         self.active = self.latest_setpoint = None
@@ -161,9 +165,12 @@ class FlightLink:
         self._last_health_reason = None
         self.service_stage = 'startup'
         self._streams = {mid:{'hz':hz,'attempts':0,'sent':None,'ack':None,
-                              'seen':None,'stamp':None,'period':None,'failed':False}
-                         for mid,hz in ((31,50),(32,30),(230,5))}
+                              'seen':None,'stamp':None,'period':None,'failed':False,
+                              'max_age_us':max_age_us}
+                         for mid,hz,max_age_us in C.OFFBOARD_STREAMS}
         self._stream_pending = None
+        self._reset_priming()
+        self._reset_ekf()
 
     @staticmethod
     def _wall_us():
@@ -199,13 +206,14 @@ class FlightLink:
         return (self.offset_us is not None and self.sync_count >= C.SYNC_MIN_SAMPLES
                 and 0 <= now-self.sync_us <= C.SYNC_TIMEOUT_MS*1000)
 
-    def _stamp(self,boot_ms):
+    def _stamp(self,boot_ms,history):
+        # Keep the boot timeline continuous even when the TIMESYNC map changes.
+        reference_history = history or self.attitudes or self.velocities
         value = boot_ms*1000
-        if self.offset_us is not None:
-            reference = self.clock.now_us()+self.offset_us
-            wrap = (1<<32)*1000
-            value += ((reference-value+wrap//2)//wrap)*wrap
-        return int(value)
+        if reference_history:
+            reference = reference_history[-1][0]
+            value += ((reference-value+BOOT_WRAP_US//2)//BOOT_WRAP_US)*BOOT_WRAP_US
+        return value
 
     def _history(self,history,item):
         if history and item[0] <= history[-1][0]:
@@ -231,7 +239,9 @@ class FlightLink:
         self.generation += 1
         self.attitudes,self.velocities = [],[]
         self.estimator = self.offset_us = self.pending_sync = self.boot_ms = None
+        self.local_position = self.landed_state = None
         self.vel_ratio = None
+        self._reset_ekf()
         self._last_health_reason = None
         self.sync_count = 0
         self._sync_samples = []
@@ -279,12 +289,20 @@ class FlightLink:
                 self.armed = bool(base&128)
                 self.main_mode = (custom>>16)&255 if base&1 else 0
                 self.sub_mode = (custom>>24)&255 if base&1 else 0
-                self.offboard = self.main_mode == 6
+                self.offboard = self.main_mode == OFFBOARD_MODE
                 self.mission = self.main_mode == 4 and self.sub_mode == 4
                 if first_heartbeat or previous_mode != (self.main_mode,self.sub_mode,self.armed):
                     self._event('FLIGHT_MODE',now,
                                 reason='previous=%s' % (str(previous_mode) if not first_heartbeat else 'UNKNOWN'),
                                 armed=self.armed,main_mode=self.main_mode,sub_mode=self.sub_mode)
+                if previous_mode[0] != self.main_mode or previous_mode[2] != self.armed:
+                    self.cancel_setpoint('FLIGHT_MODE_CHANGED')
+                    self.queue = [row for row in self.queue if row[5] != 'POSITION_RELEASE']
+                    if (self.active is not None and self.active[5] == 'POSITION_RELEASE'
+                            and self.active[1] == 0):
+                        self.active = None
+                    if self.main_mode == POSITION_MODE or not self.armed:
+                        self._reset_ekf()
         if self.target != (sysid,compid):
             return
         if mid == 77:
@@ -318,21 +336,24 @@ class FlightLink:
                     self.rx_out_of_order += 1
                     return
             self.boot_ms = boot
-            self._history(self.attitudes,(self._stamp(boot),unit(q),gyro,now))
-            self._stream_seen(31,now,self.attitudes[-1][0])
+            if self._history(self.attitudes,(self._stamp(boot,self.attitudes),unit(q),gyro,now)):
+                self._stream_seen(31,now,self.attitudes[-1][0])
         elif mid == 32:
             values = struct.unpack('<I6f',padded(payload,28))
             if finite(values[4:7]):
-                if self._history(self.velocities,(self._stamp(values[0]),tuple(values[4:7]),now)):
+                if self._history(self.velocities,(self._stamp(values[0],self.velocities),tuple(values[4:7]),now)):
+                    self.local_position = tuple(values[1:4]) if finite(values[1:4]) else None
                     self._stream_seen(32,now,self.velocities[-1][0])
         elif mid == 230:
             values = struct.unpack('<8fH',padded(payload,42)[8:42])
             flags = values[-1]
-            ok = ((flags&7)==7 and not(flags&(128|2048)) and
-                  math.isfinite(values[0]) and 0. <= values[0] < 1.)
+            ok = (flags&7)==7 and not(flags&(128|2048))
             self.estimator = (now,ok,flags)
             self.vel_ratio = values[0]
             self._stream_seen(230,now,unpack_i64(padded(payload,42)))
+        elif mid == 245:
+            self.landed_state = padded(payload,2)[1]
+            self._stream_seen(245,now,now)
         elif mid == 111:
             p = padded(payload,16)
             tc1,token = unpack_i64(p),unpack_i64(p,8)
@@ -351,8 +372,6 @@ class FlightLink:
             self.sync_timeouts += 1
             self.offset_us,self.sync_count = None,0
             self._sync_samples = []
-            self.attitudes,self.velocities = [],[]
-            self._clear_commands('TIME_UNSYNCED')
             self._event('SYNC_TIMEOUT',now,sync_age_us=now-self.sync_us)
 
     def _accept_sync(self,remote,sent,now):
@@ -380,7 +399,6 @@ class FlightLink:
             if len(consistent) < required:
                 return
             self.offset_us = self._median(consistent)
-            self.attitudes,self.velocities = [],[]
             event = 'ACCEPT_INITIAL'
         elif abs(sample-self.offset_us) <= jitter:
             inliers = [x[2] for x in best if abs(x[2]-self.offset_us) <= jitter]
@@ -400,9 +418,6 @@ class FlightLink:
             estimate = self._median([x[2] for x in tail])
             event = 'ACCEPT_RECONVERGE'
             if abs(estimate-self.offset_us)>C.SYNC_RESET_US:
-                self.generation += 1
-                self.attitudes,self.velocities = [],[]
-                self._clear_commands('CLOCK_RESET')
                 event = 'ACCEPT_RESET'
             self.offset_us = estimate
             self.sync_count = required
@@ -410,88 +425,109 @@ class FlightLink:
         self.sync_us = now
         self._event(event,now,offset_us=self.offset_us,rtt_us=rtt,innovation_us=innovation)
 
-    def _attitude_sample(self,local_us):
-        info = {'attitude_status':'UNSYNCED','attitude_before_dt_ms':None,
-                'attitude_after_dt_ms':None,'velocity_age_ms':None}
-        if not self.synced(self.clock.now_us()):
+    def _visual_offset(self,now):
+        if not self.synced(now):
+            return None
+        offset = self.offset_us
+        history = self.attitudes or self.velocities
+        if history:
+            row = history[-1]
+            delta = row[0]-(row[-1]+offset)
+            offset += ((delta+BOOT_WRAP_US//2)//BOOT_WRAP_US)*BOOT_WRAP_US
+        for samples in (self.attitudes,self.velocities):
+            if samples:
+                row = samples[-1]
+                age_at_receipt = row[-1]+offset-row[0]
+                if not -C.ATTITUDE_EXTRAPOLATE_MS*1000 <= age_at_receipt <= C.TELEMETRY_TIMEOUT_MS*1000:
+                    return None
+        return offset
+
+    @staticmethod
+    def _sample_us(row,offset):
+        return row[-1] if offset is None else row[0]-offset
+
+    def _bracket(self,history,stamp,offset):
+        after = None
+        for index in range(len(history)-1,-1,-1):
+            row = history[index]
+            if self._sample_us(row,offset) <= stamp:
+                return row,after
+            after = row
+        return None,after
+
+    def _attitude_sample(self,stamp,offset):
+        prefix = 'RX_' if offset is None else ''
+        info = {'attitude_status':prefix+'NO_HISTORY','attitude_before_dt_ms':None,
+                'attitude_after_dt_ms':None,'offset_us':offset}
+        a,b = self._bracket(self.attitudes,stamp,offset)
+        if b is not None:
+            after = self._sample_us(b,offset)-stamp
+            info['attitude_after_dt_ms'] = after*.001
+        if a is None:
+            if b is not None:
+                info['attitude_status'] = prefix+'BEFORE_HISTORY'
             return None,info
-        if not self.attitudes:
-            info['attitude_status'] = 'NO_HISTORY'
-            return None,info
-        stamp = local_us+self.offset_us
-        history = self.attitudes
-        exact = _first_or_none(row for row in history if row[0]==stamp)
-        if exact is not None:
-            info.update(attitude_status='EXACT',attitude_before_dt_ms=0.,attitude_after_dt_ms=0.)
-            return exact[1],info
-        if stamp < history[0][0]:
-            info.update(attitude_status='BEFORE_HISTORY',attitude_after_dt_ms=(history[0][0]-stamp)*.001)
-            return None,info
-        for i in range(1,len(history)):
-            a,b = history[i-1],history[i]
-            if a[0] <= stamp <= b[0]:
-                info.update(attitude_before_dt_ms=(a[0]-stamp)*.001,
-                            attitude_after_dt_ms=(b[0]-stamp)*.001)
-                if b[0]-a[0]>C.TELEMETRY_TIMEOUT_MS*1000:
-                    info['attitude_status'] = 'GAP_TOO_WIDE'
-                    return None,info
-                f = (stamp-a[0])/(b[0]-a[0])
-                sign = -1. if sum(a[1][j]*b[1][j] for j in range(4))<0 else 1.
-                info['attitude_status'] = 'INTERPOLATED'
-                return unit(tuple((1-f)*a[1][j]+f*sign*b[1][j] for j in range(4))),info
-        a = history[-1]
-        elapsed = stamp-a[0]
+        elapsed = stamp-self._sample_us(a,offset)
         info['attitude_before_dt_ms'] = -elapsed*.001
-        if not 0 <= elapsed <= C.ATTITUDE_EXTRAPOLATE_MS*1000:
-            info['attitude_status'] = 'EXTRAPOLATION_LIMIT'
+        if elapsed == 0:
+            info.update(attitude_status=prefix+'EXACT',attitude_after_dt_ms=0.)
+            return a[1],info
+        if b is not None:
+            interval = elapsed+after
+            if interval > C.TELEMETRY_TIMEOUT_MS*1000:
+                info['attitude_status'] = prefix+'GAP_TOO_WIDE'
+                return None,info
+            f = elapsed/interval
+            sign = -1. if sum(a[1][j]*b[1][j] for j in range(4))<0 else 1.
+            info['attitude_status'] = prefix+'INTERPOLATED'
+            return unit(tuple((1-f)*a[1][j]+f*sign*b[1][j] for j in range(4))),info
+        if elapsed > C.ATTITUDE_EXTRAPOLATE_MS*1000:
+            info['attitude_status'] = prefix+'EXTRAPOLATION_LIMIT'
             return None,info
-        dt = elapsed*1e-6
-        half = tuple(v*dt*.5 for v in a[2])
-        info['attitude_status'] = 'EXACT' if elapsed==0 else 'EXTRAPOLATED'
+        half = tuple(v*elapsed*.5e-6 for v in a[2])
+        info['attitude_status'] = prefix+'EXTRAPOLATED'
         return unit(_qmul(a[1],(1.,half[0],half[1],half[2]))),info
 
     def attitude_at(self,local_us):
-        return self._attitude_sample(local_us)[0]
+        return self._attitude_sample(local_us,self._visual_offset(self.clock.now_us()))[0]
 
-    def _velocity_sample(self,local_us):
-        if not self.synced(self.clock.now_us()) or not self.velocities:
+    def _velocity_sample(self,stamp,offset):
+        a,b = self._bracket(self.velocities,stamp,offset)
+        if a is None:
             return None,None
-        stamp = local_us+self.offset_us
-        history = self.velocities
-        exact = _first_or_none(row for row in history if row[0]==stamp)
-        if exact is not None:
-            return exact[1],0.
-        if stamp<history[0][0]:
-            return None,None
-        for a,b in zip(history,history[1:]):
-            if a[0]<=stamp<=b[0]:
-                if b[0]-a[0]>C.TELEMETRY_TIMEOUT_MS*1000:
-                    return None,None
-                f = (stamp-a[0])/(b[0]-a[0])
-                return tuple(a[1][i]+f*(b[1][i]-a[1][i]) for i in range(3)),0.
-        a = history[-1]
-        age = stamp-a[0]
-        if 0<=age<=C.TELEMETRY_TIMEOUT_MS*1000:
-            return a[1],age*.001
-        return None,age*.001
+        before = self._sample_us(a,offset)
+        age = stamp-before
+        if b is not None and age:
+            interval = self._sample_us(b,offset)-before
+            if interval > C.TELEMETRY_TIMEOUT_MS*1000:
+                return None,None
+            f = age/interval
+            return tuple(a[1][i]+f*(b[1][i]-a[1][i]) for i in range(3)),0.
+        return (a[1] if age <= C.TELEMETRY_TIMEOUT_MS*1000 else None),age*.001
 
     def velocity_at(self,local_us):
-        return self._velocity_sample(local_us)[0]
+        return self._velocity_sample(local_us,self._visual_offset(self.clock.now_us()))[0]
 
     def observation_at(self,local_us):
-        q,info = self._attitude_sample(local_us)
-        velocity,age = self._velocity_sample(local_us)
+        offset = self._visual_offset(self.clock.now_us())
+        q,info = self._attitude_sample(local_us,offset)
+        velocity,age = self._velocity_sample(local_us,offset)
         info['velocity_age_ms'] = age
         return q,velocity,info,self.generation
 
-    def displacement(self,capture_us,control_us):
-        if control_us<capture_us or not self.synced(self.clock.now_us()):
+    def displacement(self,capture_us,control_us,alignment=None):
+        if control_us<capture_us:
             return None
+        # The frame and its later control update use the same clock map.
+        offset = (alignment['offset_us'] if alignment is not None and 'offset_us' in alignment
+                  else self._visual_offset(self.clock.now_us()))
         knots = [capture_us]
-        knots.extend(row[0]-self.offset_us for row in self.velocities
-                     if capture_us<row[0]-self.offset_us<control_us)
+        for row in self.velocities:
+            stamp = self._sample_us(row,offset)
+            if knots[-1]<stamp<control_us:
+                knots.append(stamp)
         knots.append(control_us)
-        velocities = [self.velocity_at(stamp) for stamp in knots]
+        velocities = [self._velocity_sample(stamp,offset)[0] for stamp in knots]
         if any(v is None for v in velocities):
             return None
         # Even if an endpoint is exact, never integrate across an uncovered gap.
@@ -502,19 +538,113 @@ class FlightLink:
                          for left,right,a,b in zip(knots,knots[1:],velocities,velocities[1:]))
                      for i in range(3))
 
+    def _stream_fresh(self,mid,now):
+        stream = self._streams[mid]
+        stamp = stream['seen']
+        return stamp is not None and 0 <= now-stamp <= stream['max_age_us']
+
     def _health_reason(self,now):
-        reason = 'OK'
-        if not self.connected(now): reason = 'HEARTBEAT_STALE'
-        elif not self.synced(now): reason = 'TIME_UNSYNCED'
-        elif not self.attitudes or not 0<=now-self.attitudes[-1][3]<=C.TELEMETRY_TIMEOUT_MS*1000: reason = 'ATTITUDE_STALE'
-        elif not self.velocities or not 0<=now-self.velocities[-1][2]<=C.TELEMETRY_TIMEOUT_MS*1000: reason = 'VELOCITY_STALE'
-        elif self.estimator is None or not 0<=now-self.estimator[0]<=C.ESTIMATOR_TIMEOUT_MS*1000 or not self.estimator[1]: reason = 'ESTIMATOR_UNREADY'
-        if reason=='OK':
-            q_age = now+self.offset_us-self.attitudes[-1][0]
-            v_age = now+self.offset_us-self.velocities[-1][0]
-            if not -30000<=q_age<=C.TELEMETRY_TIMEOUT_MS*1000: reason = 'ATTITUDE_SAMPLE_STALE'
-            elif not -30000<=v_age<=C.TELEMETRY_TIMEOUT_MS*1000: reason = 'VELOCITY_SAMPLE_STALE'
-        return reason
+        if not self.connected(now):
+            return 'HEARTBEAT_STALE'
+        if not self._stream_fresh(31,now):
+            return 'ATTITUDE_STALE'
+        if not self._stream_fresh(32,now):
+            return 'VELOCITY_STALE'
+        if self.estimator is None or not self._stream_fresh(230,now) or not self.estimator[1]:
+            return 'ESTIMATOR_UNREADY'
+        if not 0. <= self.vel_ratio <= C.RATIO_PAUSE_MAX:
+            return 'ESTIMATOR_RATIO_INVALID'
+        if self.offboard and self._ekf_abort_reason:
+            return self._ekf_abort_reason
+        return 'OK'
+
+    def _stable_speed(self):
+        if not self.velocities:
+            return False
+        vx,vy,vz = self.velocities[-1][1]
+        return vx*vx+vy*vy <= C.STABLE_SPEED_XY**2 and abs(vz) <= C.STABLE_SPEED_Z
+
+    def _reset_priming(self):
+        self._prime_first_tx = self._prime_last_tx = self._prime_stable_since = None
+        self.priming_ready = False
+
+    def _service_priming(self,now,reason):
+        if not C.NAV_ENABLE or not self.armed or self.main_mode != POSITION_MODE or reason != 'OK':
+            self._reset_priming()
+            return
+        _,x,y,_ = self.attitudes[-1][1]
+        stable = (self.vel_ratio <= C.RATIO_NORMAL_MAX
+                  and self.landed_state == IN_AIR and self._stream_fresh(245,now)
+                  and self.local_position is not None and (self.estimator[2]&40) == 40
+                  and 1.-2.*(x*x+y*y) >= .70 and self._stable_speed())
+        if not stable:
+            self._prime_stable_since = None
+        elif self._prime_stable_since is None:
+            self._prime_stable_since = now
+        ready = (self._prime_stable_since is not None
+                 and now-self._prime_stable_since >= C.PRIMING_DURATION_US
+                 and self._prime_first_tx is not None
+                 and self._prime_last_tx-self._prime_first_tx >= C.PRIMING_DURATION_US
+                 and 0 <= now-self._prime_last_tx < C.CONTROL_GAP_US)
+        if ready and not self.priming_ready:
+            self._event('READY',now,reason='CONTINUOUS_ZERO_VELOCITY')
+        self.priming_ready = ready
+
+    def _reset_ekf(self):
+        self._ekf_abort_reason = None
+        self._ekf_pause_us = self._ekf_bad_since = None
+        self._ekf_recover_since = self._ekf_recover_stamp = None
+        self._ekf_recover_samples = 0
+
+    def _abort_ekf(self,now,reason):
+        self._reset_ekf()
+        self._ekf_abort_reason = reason
+        self.cancel_setpoint(reason)
+        self._event('EKF_ABORT',now,reason=reason,vel_ratio=self.vel_ratio)
+
+    def _service_ekf(self,now):
+        if (not C.NAV_ENABLE or not self.offboard or not self.armed
+                or not self.connected(now) or self.estimator is None or self._ekf_abort_reason):
+            return
+        ratio,stamp = self.vel_ratio,self.estimator[0]
+        if not 0. <= ratio <= C.RATIO_PAUSE_MAX:
+            self._abort_ekf(now,'ESTIMATOR_RATIO_INVALID')
+            return
+        reason = self._health_reason(now)
+        if self._ekf_pause_us is None:
+            if ratio <= C.RATIO_NORMAL_MAX or reason != 'OK':
+                return
+            self._ekf_pause_us = now
+            self._event('EKF_PAUSE',now,reason='RATIO_HIGH',vel_ratio=ratio)
+
+        if reason != 'OK':
+            self._abort_ekf(now,reason)
+            return
+        if not 0 <= now-stamp <= C.RATIO_SAMPLE_MAX_US:
+            self._abort_ekf(now,'ESTIMATOR_RECOVERY_STALE')
+            return
+        if now-self._ekf_pause_us >= C.RATIO_PAUSE_MAX_US:
+            self._abort_ekf(now,'RATIO_RECOVERY_TIMEOUT')
+            return
+        if ratio > C.RATIO_NORMAL_MAX:
+            if self._ekf_bad_since is None:
+                self._ekf_bad_since = now
+            self._ekf_recover_since = self._ekf_recover_stamp = None
+            self._ekf_recover_samples = 0
+            if now-self._ekf_bad_since >= C.RATIO_BAD_MAX_US:
+                self._abort_ekf(now,'RATIO_PERSISTENT')
+            return
+
+        self._ekf_bad_since = None
+        if self._ekf_recover_stamp != stamp:
+            self._ekf_recover_stamp = stamp
+            if self._ekf_recover_since is None:
+                self._ekf_recover_since = stamp
+            self._ekf_recover_samples += 1
+        if (self._ekf_recover_samples >= C.RATIO_RECOVER_SAMPLES
+                and stamp-self._ekf_recover_since >= C.RATIO_RECOVER_US and self._stable_speed()):
+            self._reset_ekf()
+            self._event('EKF_RESUME',now,vel_ratio=ratio)
 
     def state(self,now=None):
         now = self.clock.now_us() if now is None else now
@@ -524,11 +654,13 @@ class FlightLink:
         if q is not None:
             r = quaternion_rotation(q)
             yaw = math.atan2(r[1][0],r[0][0])
-        return {'ready':reason=='OK','reason':reason,'armed':self.armed,'offboard':self.offboard,
+        return {'ready':reason=='OK','reason':reason,'connected':self.connected(now),
+                'armed':self.armed,'offboard':self.offboard,'ekf_paused':self._ekf_pause_us is not None,
+                'priming_ready':self.priming_ready,
                 'q':q,'yaw':yaw,'mission':self.mission,'main_mode':self.main_mode,'sub_mode':self.sub_mode,
                 'mission_seq':self.mission_seq,'generation':self.generation,
                 'velocity':self.velocities[-1][1] if self.velocities else None,
-                'local_position_ready':reason=='OK' and self.estimator is not None and (self.estimator[2]&40)==40,
+                'local_position_ready':reason=='OK' and self.local_position is not None and (self.estimator[2]&40)==40,
                 'tx_status':self._tx_status,'tx_capture_us':self._tx_capture_us,
                 'tx_us':self._tx_us,'tx_age_us':self._tx_age_us,'tx_control_us':self._tx_control_us}
 
@@ -541,8 +673,8 @@ class FlightLink:
                 'sync_age_us':age(self.sync_us),'queue_wait_us':self._last_queue_wait,
                 'poll_gap_us':self._max_poll_gap,'poll_wall_gap_us':self._max_poll_wall_gap,
                 'heartbeat_age_us':age(self.hb_us),
-                'attitude_age_us':None if not self.attitudes or self.offset_us is None else now+self.offset_us-self.attitudes[-1][0],
-                'velocity_age_us':None if not self.velocities or self.offset_us is None else now+self.offset_us-self.velocities[-1][0],
+                'attitude_age_us':age(self._streams[31]['seen']),
+                'velocity_age_us':age(self._streams[32]['seen']),
                 'bad_crc':self.parser.bad_crc,'rx_out_of_order':self.rx_out_of_order,
                 'reply_mismatch':self.reply_mismatch,'sync_timeouts':self.sync_timeouts,
                 'tx_dropped':self.dropped,'events_dropped':self.events_dropped,
@@ -612,6 +744,8 @@ class FlightLink:
     def request_mode(self,main_mode,sub_mode=0,reason='REQUEST'):
         queued = self.send_command(176,(1.,float(main_mode),float(sub_mode)))
         sequence = self.queue[-1][0][4] if queued else -1
+        if queued and main_mode == POSITION_MODE and reason in ('LOST_RELEASE','LOOP_STALE'):
+            self.queue[-1][5] = 'POSITION_RELEASE'
         self._event('MODE_REQUEST',reason='main=%d sub=%d queued=%d seq=%d trigger=%s' %
                     (main_mode,sub_mode,queued,sequence,reason))
         return queued
@@ -624,6 +758,7 @@ class FlightLink:
         if self._setpoint_expected:
             self._event('CONTROL_RELEASE',reason=reason)
         self._setpoint_expected = False
+        self._reset_priming()
         self._setpoint_gap_start = None
         self._setpoint_delay_reported = False
         self.latest_setpoint = None
@@ -635,23 +770,40 @@ class FlightLink:
         self._control_capture_us = capture_us
         self._control_measurement_us = measurement_us
 
+    def _setpoint_block(self,now,guided):
+        if not C.NAV_ENABLE:
+            return 'DISABLED'
+        reason = self._health_reason(now)
+        if reason != 'OK':
+            return reason
+        if not self.armed:
+            return 'DISARMED'
+        if self.main_mode not in (POSITION_MODE,OFFBOARD_MODE) or (guided and not self.offboard):
+            return 'WAIT_OFFBOARD'
+        if guided and self._ekf_pause_us is not None:
+            return 'EKF_PAUSED'
+        return None
+
     def send_velocity(self,velocity,yaw,now=None):
         now = self.clock.now_us() if now is None else now
-        state = self.state(now)
-        if not C.NAV_ENABLE or C.readiness_errors() or not state['ready'] or not state['armed']:
-            reason = ('DISABLED' if not C.NAV_ENABLE else 'CONFIG_UNCONFIRMED' if C.readiness_errors()
-                      else state['reason'] if not state['ready'] else 'DISARMED')
-            self.cancel_setpoint(reason)
-            return False
-        if len(velocity)!=3 or not finite(tuple(velocity)+(yaw,)):
+        yaw_value = 0. if yaw is None else yaw
+        if len(velocity)!=3 or not finite(tuple(velocity)+(yaw_value,)):
             self.cancel_setpoint('INVALID_REFERENCE')
             return False
+        guided = any(velocity) or yaw is not None
+        reason = self._setpoint_block(now,guided)
+        if reason or C.readiness_errors():
+            self.cancel_setpoint(reason or 'CONFIG_UNCONFIRMED')
+            return False
         mask = 1|2|4|64|128|256|2048
-        stamp = int(now+self.offset_us)//1000
+        if yaw is None:
+            mask |= 1024
+        stamp = int(now)//1000
         payload = struct.pack('<I11fHBBB',stamp&0xffffffff,0.,0.,0.,velocity[0],velocity[1],velocity[2],
-                              0.,0.,0.,yaw,0.,mask,self.target[0],self.target[1],1)
+                              0.,0.,0.,yaw_value,0.,mask,self.target[0],self.target[1],1)
         self.latest_setpoint = [self._packet(84,payload),0,now,True,None,
-                                ('SETPOINT',self._control_capture_us,self.generation,now,self._control_measurement_us)]
+                                ('SETPOINT',self._control_capture_us,self.generation,now,
+                                 self._control_measurement_us,self.main_mode,guided)]
         if not self._setpoint_expected:
             self._setpoint_gap_start = now
             self._setpoint_delay_reported = False
@@ -674,16 +826,19 @@ class FlightLink:
         now = self.clock.now_us()
         expired = now-created>C.MAX_TX_AGE_MS*1000
         sync_expired = tag in ('SYNC_REPLY','SYNC_REQUEST') and now-created>C.SYNC_QUEUE_TIMEOUT_MS*1000
+        if is_setpoint:
+            _,capture_us,generation,control_us,measurement,main_mode,guided = tag
         if position==0 and is_setpoint:
-            health = self.state(now)
-            measurement = tag[4] if isinstance(tag,tuple) and len(tag)>4 else None
             stale_measurement = measurement is not None and not 0<=now-measurement<=C.MAX_PREDICTION_MS*1000
-            if not health['ready'] or not health['armed'] or stale_measurement:
+            reason = self._setpoint_block(now,guided)
+            if generation != self.generation or main_mode != self.main_mode:
+                reason = 'FLIGHT_MODE_CHANGED'
+            elif stale_measurement:
+                reason = 'OBSERVATION_STALE'
+            if reason:
                 self.active = None
                 self.dropped += 1
                 self._tx_status = 'REJECTED'
-                reason = ('OBSERVATION_STALE' if stale_measurement else
-                          'DISARMED' if not health['armed'] else health['reason'])
                 self._event('TX_REJECTED',now,reason=reason,queue_wait_us=now-created)
                 return
         if position==0 and (((is_setpoint or control) and (not C.NAV_ENABLE or expired or not self.connected(now))) or sync_expired):
@@ -725,29 +880,34 @@ class FlightLink:
             if is_setpoint:
                 self._tx_status = 'WRITTEN'
                 self._tx_us = self.clock.now_us()
-                self._tx_capture_us = tag[1] if isinstance(tag,tuple) else None
-                self._tx_control_us = tag[3] if isinstance(tag,tuple) and len(tag)>3 else None
+                self._tx_capture_us = capture_us
+                self._tx_control_us = control_us
                 self._tx_age_us = None if self._tx_capture_us is None else self._tx_us-self._tx_capture_us
                 self.setpoint_tx_count += 1
                 self._check_setpoint_gap(self._tx_us)
+                if main_mode == self.main_mode == POSITION_MODE and self.armed and self._setpoint_expected:
+                    if self._prime_last_tx is None or not 0 <= self._tx_us-self._prime_last_tx < C.CONTROL_GAP_US:
+                        self._prime_first_tx = self._tx_us
+                    self._prime_last_tx = self._tx_us
                 if self._setpoint_expected:
                     self._setpoint_gap_start = self._tx_us
                     self._setpoint_delay_reported = False
             elif control in ('MODE','OFFBOARD'):
                 payload = padded(packet[10:10+packet[1]],33)
-                main_mode,sub_mode = struct.unpack('<2f',payload[4:12])
-                self._event('MODE_TX',reason='main=%g sub=%g seq=%d' % (main_mode,sub_mode,packet[4]))
+                mode,sub_mode = struct.unpack('<2f',payload[4:12])
+                self._event('MODE_TX',reason='main=%g sub=%g seq=%d' % (mode,sub_mode,packet[4]))
 
     def _service_streams(self,now):
-        if not C.REQUEST_STREAMS or not self.connected(now): return
+        if not C.REQUEST_STREAMS or not self.connected(now) or now-self.request_sent<C.STREAM_REQUEST_GAP_US:
+            return
         waiting = self.queue+([self.active] if self.active is not None else [])
         if any(len(x)>5 and isinstance(x[5],tuple) and x[5][0]=='STREAM' for x in waiting): return
-        for mid in (31,32,230):
+        for mid,_,_ in C.OFFBOARD_STREAMS:
             s = self._streams[mid]
             if s['failed']: continue
-            if s['sent'] is not None and now-s['sent']<C.STREAM_RETRY_MS*1000: return
-            recent = s['seen'] is not None and 0<=now-s['seen']<=max(3e6/s['hz'],C.TELEMETRY_TIMEOUT_MS*1000)
-            rate_ok = s['period'] is not None and s['period']<=2e6/s['hz']
+            if s['sent'] is not None and now-s['sent']<C.STREAM_RETRY_MS*1000: continue
+            recent = self._stream_fresh(mid,now)
+            rate_ok = s['period'] is not None and 500000 <= s['period']*s['hz'] <= 2000000
             if s['attempts'] and recent and rate_ok:
                 if self._stream_pending==mid: self._stream_pending = None
                 continue
@@ -807,12 +967,14 @@ class FlightLink:
             if self.connected(now) and self.pending_sync is None and not queued and now-self.sync_sent>=interval*1000:
                 if self._queue(111,pack_i64(0)+pack_i64(now*1000)): self.sync_sent = now
             self._service_streams(now)
+        self._service_ekf(now)
         reason = self._health_reason(now)
         if reason != self._last_health_reason:
             self._last_health_reason = reason
             self._event('HEALTH',now,**self.comm_snapshot(now))
         self._check_setpoint_gap(now)
         self._flush(self.clock.now_us())
+        self._service_priming(self.clock.now_us(),reason)
         if service_sync and self.pending_sync is not None and self.connected(self.clock.now_us()):
             token,sent = self.pending_sync
             start_wall = self._wall_us()

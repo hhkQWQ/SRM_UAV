@@ -259,8 +259,12 @@ class OffboardTest:
             self._abort("BENCH_MODE_AIRBORNE", now)
             return
         stable = _stable(self.link.velocity)
-        if mode == POSITION_MODE and not active:
-            self._prime(now, stable and (airborne or bench_ground))
+        if mode == POSITION_MODE:
+            if active:
+                self._record(now, "ABORT MODE_EXIT")
+                self._wait("MODE_EXIT")
+            else:
+                self._prime(now, stable and (airborne or bench_ground))
             return
         if mode != OFFBOARD_MODE:
             if active:

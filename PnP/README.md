@@ -1,6 +1,6 @@
 # OpenMV / PX4 1.17 室内 Offboard 视觉导航
 
-运行逻辑：人工启动程序，在 Position 中起飞、靠近装甲板并减速 → 零速度参考预热 → 遥控器切入 Offboard → 开始识别、PnP 和跟踪 → 跟踪状态为有效的 `MEASURED` 或 `PREDICTED` 时执行视觉导航 → 对准并保持机体参考点距靶面 1 米。
+人工启动程序，在 Position 中起飞、靠近装甲板并减速。OpenMV 发送零速度参考预热，绿灯提示预热完成。飞手手动切入 Offboard 后开始识别、PnP 和跟踪，获得有效的 `MEASURED` 或 `PREDICTED` 后执行视觉导航，对准并保持机体参考点距靶面 1 米。
 
 运行只使用现有的 `main.py → TargetTracker → VisualServo → FlightLink`。仿真也直接调用main.py中的 `vision_enabled/process_image/update_control/pose_log_row`，不再复制另一套处理链。目标确认由跟踪器完成，控制器直接使用其结果；没有独立接管文件，也没有额外的 `ACTIVE` 阶段、稳定1秒或等待5秒门槛。控制仍检查解锁、实际Offboard、飞控遥测、标定配置、三维位置和观测年龄。
 
@@ -43,46 +43,50 @@
 `DISABLED`：NAV_ENABLE=False；相机继续观察和识别，控制器停止提供导航参考。
 `CONFIG_UNCONFIRMED`：模型、标定、外参或控制配置未通过检查。控制器停止提供参考，具体原因可结合日志配套 JSON 的 configured 和 config_errors 查看。
 `DISARMED`：遥测检查通过，但飞控未解锁。健康检查优先，所以未解锁且遥测也异常时，会先显示遥测失败原因。
-`PRIMING`：飞控健康、已解锁且实际处于 Position。程序用零速度和当前航向提供预热参考，视觉跟踪处于 IDLE。
+`PRIMING` 表示飞控健康、已解锁且处于 Position。程序发送仅含三轴零速度的预热参考，视觉跟踪处于 IDLE。板端在确认飞控报告在空、姿态与速度稳定、本地位置可用且 `vel_ratio ≤ 2` 后，依据稳定和连续完整写入均达到 2 秒点亮绿灯。参考写入间隔达到 250 ms 会重新累计。
 `WAIT_OFFBOARD`：飞控健康、已解锁，但当前既不在 Position，也不在 Offboard。程序等待模式变化，暂不提供速度参考。
-`ACQUIRING`：处于Offboard模式，有候选，正在确认。可能还在确认二维中心，也可能已经跟住中心、正在累计三维观测。期望速度设为零，按加速度限制收速||期望速度为零，按加速度限制制动；有效数据恢复后可导航||
-`BRAKING`：处于Offboard模式，当前拿不到可用目标位置。可能是还没看到目标、位置已过期，或缺少速度数据而无法做位移补偿。期望速度同样设为零||同上，缺测持续超过800ms则释放||
+`ACQUIRING` 表示处于 Offboard 且正在确认候选目标的二维中心或三维位置。期望速度为零，参考按加速度限制收速。
+`BRAKING` 表示处于 Offboard 且缺少可用目标位置，例如尚未看到目标、观测过期或速度样本不足以补偿位移。参考按加速度限制收速。
+`EKF_PAUSED` 表示飞控估计器正按 `vel_ratio` 规则暂停运动。控制发送零速度，识别与跟踪继续。
 `TARGET_CHANGED`：已有控制目标后，跟踪目标代数发生变化；本次期望速度置零、清除到位与下降许可，随后使用新目标
-`CENTERING`：当前比目标高度高出5cm以上，且下降条件还未满足。先做水平纠偏，竖直速度参考向零收敛。
+`CENTERING` 表示当前比目标高度高出 10 cm 以上，且下降条件尚未满足。先做水平纠偏，竖直速度参考向零收敛。
 `ALIGN`：使用有效实测位置计算限幅后的三轴速度。向下运动仍需满足水平对准和图像边缘条件。刚进入到位范围、尚未持续满 700 ms 时，也可以是这个状态。
 `PREDICT`：暂时缺少新测量，短时预测位置仍可用。控制器继续有限的水平纠偏，竖直速度参考向零收敛，并清除到位计时。
-`HOLD`：水平距离误差和高度误差分别在 5 cm 内，且实测输入持续满足条件至少 700 ms。比例外环继续纠偏，超出容差或转入预测就退出 HOLD。
+`HOLD` 表示水平距离误差和高度误差分别在 10 cm 内，且实测输入持续满足条件至少 700 ms。比例外环继续纠偏，超出容差或转入预测就退出 HOLD。
 `LOST_RELEASE`：在 Offboard 中连续 超过 800 ms 没有可用目标位置，停止提供速度参考。ACQUIRING和BRAKING共用这段计时。如果有效数据恢复且飞控仍在 Offboard，控制器可以重新计算参考。
 `LOOP_STALE`：两次控制更新时间差为负或超过 250 ms，本次停止提供参考，并清除内部速度指令和相关计时。
-与flight相同的失败原因：遥测健康检查失败，`nav` 会直接显示原因，例如 TIME_UNSYNCED 或 VELOCITY_STALE。此时停止提供参考，恢复后按实际飞控模式重新判断。
+遥测健康检查失败时，`nav` 显示相应 `flight` 原因并停止提供参考。
 
 
 ### 飞控健康原因 flight
 `flight=OK`只表示本程序的通信/估计门控通过，不代表PX4已经允许Offboard，也不包含解锁、模式、配置或目标确认条件。若多个条件失败，reason按下表顺序显示首项；HEALTH事件和周期摘要保留原始判据供电脑端核对。
 
-`HEARTBEAT_STALE` | 目标 PX4 的心跳没能刷新。 可能还没识别到目标飞控，也可能最近一次有效心跳的接收年龄超出 0～1500 ms。| 需要关注heartbeat_age_us、rx_bytes、rx_heartbeats、rx_last_hb_*、签名/CRC计数 |
-`TIME_UNSYNCED` | 两端时钟还没对齐，或已有的同步已失效。 初次建立时钟映射需要至少 3 个一致样本。距上次接受的同步更新超过 5 秒，映射失效 | 需要关注offset_us、sync_age_us、rtt_us及同步异常事件 |
-`ATTITUDE_STALE` | OpenMV 没有及时接纳有效姿态。没有有效四元数历史，或最近一条的接收年龄超出 0～200 ms。 | 需要关注attitude_age_us、SERVICE_DELAY及流请求事件 |
-`VELOCITY_STALE` | OpenMV 没有及时接纳有效速度。 没有有效速度历史，或最近一条的接收年龄超出 0～200 ms。 | 需要关注velocity_age_us、SERVICE_DELAY及流请求事件 |
-`ESTIMATOR_UNREADY` | 飞控估计器没通过本程序的检查。 可能缺少 ESTIMATOR_STATUS、接收年龄超出 0～1000 ms，也可能是 estimator_flags 或 vel_ratio 不合格。 | 需要关注estimator_age_us、estimator_flags、vel_ratio |
-`ATTITUDE_SAMPLE_STALE` | 姿态刚收到也可能报这个。按 PX4 消息自带的时间戳计算，最新姿态离当前时刻太远，超出 −30～200 ms。| 需要关注attitude_age_us与同步状态 |
-`VELOCITY_SAMPLE_STALE` | 同样检查 PX4 消息自带的时间戳，对象是最新速度，允许范围也是 −30～200 ms。 | 需要关注velocity_age_us与同步状态 |
-`LINK_DISABLED` | LINK_ENABLE=False | 需要关注LINK_ENABLE数值 |
+| flight | 本地接收检查 |
+| --- | --- |
+| `HEARTBEAT_STALE` | 心跳缺失或有效心跳已超过 2500 ms |
+| `ATTITUDE_STALE` | 有效姿态缺失或已超过 800 ms |
+| `VELOCITY_STALE` | 有效速度缺失或已超过 500 ms |
+| `ESTIMATOR_UNREADY` | 估计器状态缺失、已超过 1500 ms 或标志不合格 |
+| `ESTIMATOR_RATIO_INVALID` | `vel_ratio` 超出有效范围 `0 ≤ ratio ≤ 3` |
+| `ESTIMATOR_RECOVERY_STALE`、`RATIO_PERSISTENT`、`RATIO_RECOVERY_TIMEOUT` | 本次 Offboard 遇到估计器恢复失败，参考流已中止 |
+| `LINK_DISABLED` | 配置关闭飞控链路 |
 
-estimator_flags按MAVLink位值解释：1=姿态、2=水平速度、4=垂直速度、8=相对水平位置、16=绝对水平位置、32=垂直位置、128=恒定位置模式、2048=加速度异常。当前健康门控要求1/2/4均置位、128/2048均清零，并要求有限的`0≤vel_ratio<1`。Position退出请求还要求8和32置位。原始flags不是PX4的vehicle_local_position.xy_valid；当前发送的是速度参考，复盘还需结合PX4的速度有效性与模式拒绝记录。[MAVLink估计器标志](https://mavlink.io/en/messages/common.html#ESTIMATOR_STATUS_FLAGS)
+健康判定要求 1、2、4 位均置位，128 和 2048 位均清零。预热就绪和 Position 退出请求还检查本地位置及 8、32 位。[MAVLink 估计器标志](https://mavlink.io/en/messages/common.html#ESTIMATOR_STATUS_FLAGS)
 
-控制CSV的attitude_status是“图像采集时姿态匹配结果”，与flight当前健康原因不同：EXACT/INTERPOLATED/EXTRAPOLATED表示成功；UNSYNCED、NO_HISTORY、BEFORE_HISTORY、GAP_TOO_WIDE、EXTRAPOLATION_LIMIT表示该帧缺少可用姿态。
+板端请求 `LOCAL_POSITION_NED` 20 Hz、`ATTITUDE_QUATERNION` 10 Hz、`ESTIMATOR_STATUS` 5 Hz、`EXTENDED_SYS_STATE` 3 Hz。在空状态用于预热提示，样本有效期为 2 秒。
 
 ## 执行与退出
 
 1. 人工启动程序并在 Position 中起飞，靠近装甲板、减速。程序在已解锁、配置就绪、遥测健康的 Position 中输出零速度参考，`nav=PRIMING`。相机可采图预览，但不运行检测或PnP。
-2. `PRIMING` 后等待至少约1.2秒，再由遥控器切Offboard。PX4 1.17要求切换前持续接收设定值至少约1秒，运行中高于2Hz；该等待是操作要求，没有另设程序接管计时器。程序以心跳中的实际Offboard为准。[PX4 Offboard](https://docs.px4.io/v1.17/en/flight_modes/offboard)
+2. 绿灯亮起时可由遥控器手动切入 Offboard。绿灯和 `READY` 日志表示板端完成预热，程序根据 PX4 心跳确认实际进入 Offboard。[PX4 Offboard](https://docs.px4.io/v1.17/en/flight_modes/offboard)
 3. 进入Offboard后开始识别和跟踪；未确认的中心或二维中心统一为 `ACQUIRING`，不据此朝目标移动。一旦跟踪器给出有效 `MEASURED/PREDICTED`，即按原控制器导航，仍保留加速度约束和目标切换时的过渡。
-4. 先水平对准，进入10cm水平走廊才允许下降；超出16cm或目标接近图像边缘时停止下降。预测允许水平导航，竖直参考向零制动，不继续盲降。最大水平/垂直速度为0.30/0.15m/s，并限制加速度。
+4. 视觉控制使用水平、垂直增益 `0.60 / 0.50`，到位容差均为 10 cm。进入 10 cm 水平走廊后允许下降，超出 16 cm 或目标接近图像边缘时停止下降。预测允许水平导航，竖直参考向零制动。最大水平、垂直速度为 `0.30 / 0.15 m/s`，并限制加速度。
 5. 数据不足或丢靶时，只执行原有零目标速度的有界制动，不再产生目标引导；持续超过 `LOST_BRAKE_MS=800` ms 后，`nav=LOST_RELEASE`，停止参考。本地位置和遥测健康时，板端在进入该释放状态时请求一次Position；其他情况依靠PX4已配置的失效处置。
-6. 人工切走Offboard后，板端停止识别并清除上一轮图像跟踪历史；控制器清除运动参考、下降许可和到位确认。回到Position后只预热零速度，再次切Offboard按同一套条件工作。
+6. 人工切回 Position 后，板端清理上一轮跟踪、控制和 EKF 暂停状态，再次发送零速度预热。同一架次可以再次手动切入 Offboard。
 
-短时缺测恢复到有效 `MEASURED/PREDICTED` 且飞控仍在Offboard时，可以继续导航；没有额外接管层的锁止或重复确认。飞控若已经退出Offboard，则必须由操作者重新切入。遥测不健康或控制循环间隔超过250ms时停止参考；进入 `LOOP_STALE` 且本地位置健康时同样有界请求一次Position。
+短时缺测恢复到有效 `MEASURED/PREDICTED` 且飞控仍在 Offboard 时，可以继续导航。遥测不健康或控制循环间隔超过 250 ms 时停止参考。进入 `LOOP_STALE` 且本地位置健康时，同样请求一次 Position。
+
+`2 < vel_ratio ≤ 3` 时进入 `EKF_PAUSED`。暂停期间继续识别，以零速度发送参考，丢靶计时照常运行。恢复需要至少 3 个不同的新样本回到 `vel_ratio ≤ 2`，跨度至少 400 ms，并满足水平速度 ≤ 0.15 m/s、垂直速度绝对值 ≤ 0.12 m/s。异常连续 600 ms、暂停达 1.5 秒、恢复样本超过 400 ms 或比值越界时，本次参考流中止。飞手切回 Position 可重新预热。
 
 ## 纯室内定位与飞控配置
 
@@ -96,8 +100,8 @@ estimator_flags按MAVLink位值解释：1=姿态、2=水平速度、4=垂直速�
 
 时间同步解决的是「这张图对应哪一刻的飞控数据」。延迟补偿解决的是「从拍照到控制更新，飞机又移动了多少」。
 1. 用 FlightLink 对齐 OpenMV 和 PX4 的时钟。 TIMESYNC 在串口首次写入前填入发送时间，接收端按每条报文的处理时刻取时间，因此软件发送队列里的等待不会算进往返时间。一次写入若返回 0 字节，下次会重新取时。若已经写出部分报文，剩余字节沿用原报文继续发送。
-2. 用多次测量估计时钟偏移。 启动和恢复时约每 200 ms 尝试一次，稳定后约每 1 秒一次。程序优先使用往返时间较短的样本，至少有 3 个一致样本才建立同步。往返时间上限是 30 ms，已建立的同步超过 5 秒未更新就会失效。单次偏差过大时先拒绝该次更新，确认时钟大幅变化、PX4 重启或本地时钟回退后，旧观测会失效。
-3. 按图像采集时间匹配遥测，再补偿到控制时刻。 process_image() 用图像时间查询姿态和速度，有前后样本时做插值。姿态在最新样本之后最多外推 30 ms，遥测时效门限是 200 ms。到了 update_control()，程序对采集到控制之间的速度做梯形积分，用图像时刻的目标相对位置减去这段时间内飞机的位移。`track` 对应采集时刻，`control_track` 是控制器实际采用的副本。速度历史无法覆盖补偿区间时，该副本按 LOST 处理。偶尔一帧缺姿态时，跟踪器仍可在原有条件内做短时预测。
+2. 用多次测量估计时钟偏移。启动和恢复时约每 200 ms 尝试一次，稳定后约每 1 秒一次。至少 3 个一致样本才能建立同步，往返时间上限为 30 ms，超过 5 秒未更新就转用接收时间对齐。速度包时间戳始终使用 OpenMV 本地时间，发送许可依据模式、遥测接收时间和控制状态。
+3. 按图像采集时间匹配遥测，再补偿到控制时刻。`process_image()` 优先使用有效对时映射，有前后样本时做插值。对时不可用时，用同一批样本的本地接收时间匹配。姿态最多外推 30 ms，插值的样本间隔最多 200 ms。OpenMV 候选帧缺少后续姿态时，在采集后最多 100 ms 的窗口内等待可插值样本，期间继续服务通信和控制。`update_control()` 使用该帧的同一时间基准做速度积分。控制 CSV 中 `attitude_status` 以 `RX_` 开头表示使用接收时间。
 4. 在图像处理间隙继续处理通信。 OpenMV 等待新帧、做检测和执行 PnP 时，会在可让出的计算边界调用 service_runtime()。仿真复用同一套 PnP 和 FlightLink，收发由独立线程调度。OpenMV 实际最长停顿多久，看板端日志的 poll_gap_us 和 poll_wall_gap_us。
 图像时间目前取 snapshot() 起止时刻的中点减去 CAMERA_CAPTURE_DELAY_US。这个中点是曝光时刻的近似，修正值需实测。串口对时同样使用软件时间戳，仍可能受到收发两侧延迟不对称的影响。
 
@@ -143,7 +147,7 @@ REJECTED 尚未开始写入时，健康、解锁或真实观测年龄复查失�
 
 ### 基础预热诊断与200ms异常
 
-通信CSV在原字段后追加9列；配置JSON以schema_version=3记录调度参数和configured/config_errors。
+配置 JSON 记录调度参数、遥测请求频率与 `configured/config_errors`。
 
 armed/main_mode/sub_mode：心跳确认的解锁及PX4实际模式；主模式3=Position、6=Offboard
 estimator_flags/vel_ratio/estimator_age_us：原始估计状态、速度创新量和接收年龄；空值表示不可用/非有限，不能当作0
@@ -151,7 +155,7 @@ setpoint_tx_count：从本次程序启动累计完整写入的速度参考数；
 setpoint_max_gap_us：本次启动以来、应连续发送期间的最大等待/写入间隔，含首份参考等待；主动停发或链路重置分段，不跨段统计
 delay_us：延迟事件的实测间隔；正常摘要留空
 
-正常仍约1秒摘要，健康原因变化时补记HEALTH原始快照；不在线解释每个flags或评定“预热合格”。相邻摘要的setpoint_tx_count差除以时间差可估算区间平均频率，不能证明区间内没有短断流；结合最大间隔、事件和PX4接收状态核对。PRIMING是正在提供零参考，setpoint_submitted是进入本机缓冲，WRITTEN是本地完整write，均不等于PX4已采用。
+正常约 1 秒记录一条摘要，健康原因变化时补记 `HEALTH`。`READY` 记录板端达到预热条件，`EKF_PAUSE`、`EKF_RESUME` 和 `EKF_ABORT` 记录估计器状态变化。相邻摘要的 `setpoint_tx_count` 差除以时间差可估算写入频率，最大间隔和 PX4 接收状态用于核对参考流是否连续。
 
 新增性能事件仅在DIAGNOSTIC_DELAY_MS=200ms及以上记录：
 
@@ -160,7 +164,7 @@ CONTROL_DELAY：相邻控制更新间隔≥200ms
 SETPOINT_DELAY：应连续发送期间≥200ms未完整写入速度参考；每个停顿只报一次，完成写入后重新计时
 LOG_DELAY：控制日志写入或维护刷新耗时≥200ms；reason为POSE或MAINTENANCE
 
-该门限只决定新增性能事件，不改变30ms同步RTT、200ms遥测、250ms预测/控制或800ms丢靶规则。现有同步/发送错误事件与CRC等计数继续保留；正常几十毫秒波动不新增延迟事件。同一停顿可能同时造成服务、控制和发送异常，应按时间一起阅读。
+该门限用于性能事件采样。一个停顿可能同时出现在服务、控制和发送事件中，可按时间一起核对。
 
 ### 退出控制的证据
 
@@ -172,7 +176,7 @@ FLIGHT_MODE：首份有效心跳或实际模式/解锁变化；新值在armed/ma
 
 ACK的result常见值：0=接受、1=暂拒、2=拒绝、3=不支持、4=失败、5=进行中、6=取消。ACK不回显请求seq，接受也不等于已经切换；实际模式以FLIGHT_MODE及后续摘要为准。queued=0表示未入队；入队后也可能TX_EXPIRED。缺少ACK可能是没有回复或日志丢失，不能自动认定退出成功。
 
-原有释放条件只请求一次Position，没有新增重试或锁定。人工Offboard→Position会停止目标导航并继续零速度预热，因此不一定出现CONTROL_RELEASE，但应有FLIGHT_MODE。日志中有HEARTBEAT_STALE时，不能用旧模式值证明飞机此刻仍处于该模式。
+丢靶或控制循环超时进入释放状态时请求一次 Position。人工切回 Position 会记录 `FLIGHT_MODE` 并开始一轮新的预热。检查当前模式时使用新鲜心跳。
 
 预热排障顺序：先核对configured/config_errors，再看flight/HEALTH的原始判据、实际main_mode和armed，最后看参考写入计数/间隔。PX4端可查看offboard_control_mode是否持续更新；1.17在实际Offboard后才发布对应trajectory_setpoint，预热时后者不更新不能单独证明未收到参考。[PX4参考接收源码](https://github.com/PX4/PX4-Autopilot/blob/v1.17.0/src/modules/mavlink/mavlink_receiver.cpp)
 
