@@ -49,7 +49,7 @@ def setup_sensor():
     sensor.reset()
     # RGB565：后续需要颜色识别
     sensor.set_pixformat(sensor.RGB565)
-    # QVGA = 320 x 240，与 camera_params.py 的标定分辨率一致
+    # QVGA = 320 x 240，与 config.py 的标定分辨率一致
     sensor.set_framesize(sensor.QVGA)
     sensor.skip_frames(time=2000)
     # 关闭自动增益 / 白平衡 / 曝光，避免颜色阈值漂移

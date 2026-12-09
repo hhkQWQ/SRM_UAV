@@ -16,13 +16,16 @@ import math
 import threading
 from typing import NamedTuple
 
+if __package__:
+    from . import camera_mount
+else:
+    import camera_mount
 
-BASE_IN_MODEL = (0.0, 0.0, 0.24)
-CAMERA_IN_MODEL = (0.14, 0.0, 0.20)
-CAMERA_ROTATION_IN_MODEL = ((0.0, 0.0, -1.0), (0.0, -1.0, 0.0), (-1.0, 0.0, 0.0))
+
+BASE_IN_MODEL = camera_mount.BASE_IN_MODEL
 ENU_TO_NED = ((0.0, 1.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, -1.0))
-FRD_TO_FLU = ((1.0, 0.0, 0.0), (0.0, -1.0, 0.0), (0.0, 0.0, -1.0))
-OPTICAL_TO_SENSOR = ((0.0, 0.0, 1.0), (-1.0, 0.0, 0.0), (0.0, -1.0, 0.0))
+FRD_TO_FLU = camera_mount.FRD_TO_FLU
+OPTICAL_TO_SENSOR = camera_mount.OPTICAL_TO_SENSOR
 
 
 class PoseSample(NamedTuple):
@@ -122,22 +125,31 @@ def _minus(first, second):
     return tuple(a - b for a, b in zip(first, second))
 
 
-def camera_extrinsics(camera_position=CAMERA_IN_MODEL,
-                      camera_rotation=CAMERA_ROTATION_IN_MODEL):
-    """Return optical-to-base FRD placement, defaulting to original config.py."""
+def _resolve_camera_pose(camera_position, camera_rotation):
+    if camera_position is not None and camera_rotation is not None:
+        return camera_position, camera_rotation
+    rotation, translation = camera_mount.validate_extrinsics(*camera_mount.load_camera_extrinsics())
+    default_position, default_rotation = camera_mount.camera_pose_in_model(rotation, translation)
+    return (default_position if camera_position is None else camera_position,
+            default_rotation if camera_rotation is None else camera_rotation)
+
+
+def camera_extrinsics(camera_position=None, camera_rotation=None):
+    """Return optical-to-base FRD placement, defaulting to PnP/config.py."""
+    camera_position, camera_rotation = _resolve_camera_pose(camera_position, camera_rotation)
     return (_mm(_mm(FRD_TO_FLU, camera_rotation), OPTICAL_TO_SENSOR),
             _mv(FRD_TO_FLU, _minus(camera_position, BASE_IN_MODEL)))
 
 
 def compute_truth(model_position, model_quaternion, target_position=(5.0, 0.0, 1.5),
-                  velocity_enu=None, *, camera_position=CAMERA_IN_MODEL,
-                  camera_rotation=CAMERA_ROTATION_IN_MODEL):
+                  velocity_enu=None, *, camera_position=None, camera_rotation=None):
     """Compute optical and body-relative truth from a top-level model pose.
 
     Model translation must be the world pose of x500_mono_cam_down_0, not the
     local pose of camera_link or base_link from SceneBroadcaster's Pose_V.
     ``velocity_enu``, when provided, is the velocity of the base reference point.
     """
+    camera_position, camera_rotation = _resolve_camera_pose(camera_position, camera_rotation)
     model_position = _vector(model_position, 3)
     target_position = _vector(target_position, 3)
     r_wm = quaternion_rotation(model_quaternion)
@@ -179,12 +191,12 @@ class GroundTruth:
 
     def __init__(self, world="pnp_pillar", model="x500_mono_cam_down_0",
                  target="pnp_target_pillar", target_fallback=(5.0, 0.0, 1.5),
-                 *, connect=True, camera_position=CAMERA_IN_MODEL,
-                 camera_rotation=CAMERA_ROTATION_IN_MODEL):
+                 *, connect=True, camera_position=None, camera_rotation=None):
         self.world = world
         self.model = model
         self.target = target
         self.target_fallback = _vector(target_fallback, 3)
+        camera_position, camera_rotation = _resolve_camera_pose(camera_position, camera_rotation)
         self.camera_position = _vector(camera_position, 3)
         self.camera_rotation = tuple(_vector(row, 3) for row in camera_rotation)
         if len(self.camera_rotation) != 3:

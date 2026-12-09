@@ -15,7 +15,6 @@
 import math
 
 import config
-import camera_params as cam
 
 
 # ============================================================
@@ -45,12 +44,12 @@ def undistort_point(u, v):
     采用不动点迭代反解 OpenCV 畸变模型：
         x_d = x (1 + k1 r^2 + k2 r^4 + k3 r^6) + 切向项
     每次迭代用当前估计的 (x, y) 计算畸变量，再从观测值中扣除。
-    10 次迭代即可收敛到远小于 1e-6 的精度。
+    迭代次数由 config.UNDISTORT_ITERATIONS 设置。
     """
-    k1, k2, p1, p2, k3 = cam.DIST_COEFFS
+    k1, k2, p1, p2, k3 = config.DIST_COEFFS
 
-    xd = (u - cam.CX) / cam.FX
-    yd = (v - cam.CY) / cam.FY
+    xd = (u - config.CX) / config.FX
+    yd = (v - config.CY) / config.FY
 
     x = xd
     y = yd
@@ -81,19 +80,19 @@ def pixel_to_normalized(u, v):
         return undistort_point(u, v)
 
     return (
-        (u - cam.CX) / cam.FX,
-        (v - cam.CY) / cam.FY,
+        (u - config.CX) / config.FX,
+        (v - config.CY) / config.FY,
     )
 
 
 def radial_scale(u, v, x_n, y_n):
     """
     目标中心处的畸变径向尺度：|畸变坐标| / |无畸变坐标|。
-    画面中心为 1.0，边缘约 1.013。
+    光轴中心处的尺度为 1.0。
     用于对灯条像素尺寸做一阶修正（尺寸 / 尺度）。
     """
-    xd = (u - cam.CX) / cam.FX
-    yd = (v - cam.CY) / cam.FY
+    xd = (u - config.CX) / config.FX
+    yd = (v - config.CY) / config.FY
 
     ru = math.sqrt(x_n * x_n + y_n * y_n)
 
@@ -119,11 +118,11 @@ def estimate_distance(spacing_px, light_len_px):
     if config.DISTANCE_METHOD == "LENGTH":
         if light_len_px <= 0:
             return 0.0
-        return cam.FY * (config.REAL_LIGHT_LEN_MM * 0.001) / light_len_px
+        return config.FY * (config.REAL_LIGHT_LEN_MM * 0.001) / light_len_px
 
     if spacing_px <= 0:
         return 0.0
-    return cam.FX * (config.REAL_LIGHT_SPACING_MM * 0.001) / spacing_px
+    return config.FX * (config.REAL_LIGHT_SPACING_MM * 0.001) / spacing_px
 
 
 def estimate_angular_size(spacing_px, light_len_px):
@@ -132,8 +131,8 @@ def estimate_angular_size(spacing_px, light_len_px):
         size = 2 * atan(0.5 * l / f)
     """
     return (
-        2.0 * math.atan(0.5 * spacing_px / cam.FX),
-        2.0 * math.atan(0.5 * light_len_px / cam.FY),
+        2.0 * math.atan(0.5 * spacing_px / config.FX),
+        2.0 * math.atan(0.5 * light_len_px / config.FY),
     )
 
 
@@ -144,8 +143,8 @@ def los_rates(vx_px_ms, vy_px_ms, x_n=0.0, y_n=0.0):
     注意：这是目标方向相对相机的变化率，
           不是相机自身角速度，也不是无人机线速度。
     """
-    yaw_rate = (vx_px_ms * 1000.0 / cam.FX) / (1.0 + x_n * x_n)
-    pitch_rate = (vy_px_ms * 1000.0 / cam.FY) / (1.0 + y_n * y_n)
+    yaw_rate = (vx_px_ms * 1000.0 / config.FX) / (1.0 + x_n * x_n)
+    pitch_rate = (vy_px_ms * 1000.0 / config.FY) / (1.0 + y_n * y_n)
     return yaw_rate, pitch_rate
 
 

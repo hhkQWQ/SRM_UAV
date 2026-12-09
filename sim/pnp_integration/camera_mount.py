@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 FRD_TO_FLU = ((1., 0., 0.), (0., -1., 0.), (0., 0., -1.))
 OPTICAL_TO_SENSOR = ((0., 0., 1.), (-1., 0., 0.), (0., -1., 0.))
 BASE_IN_MODEL = (0., 0., .24)
+DEFAULT_ALGORITHM_DIR = Path(__file__).resolve().parents[2]/'PnP'
 
 
 def transpose(matrix):
@@ -76,6 +77,21 @@ def validate_extrinsics(rotation, translation):
     return rotation, translation
 
 
+def load_camera_extrinsics(algorithm_dir=DEFAULT_ALGORITHM_DIR):
+    config = runpy.run_path(str(Path(algorithm_dir)/'config.py'))
+    if not config.get('EXTRINSICS_CONFIRMED'):
+        raise ValueError('Original OpenMV extrinsics are not confirmed')
+    return config['R_BC'], config['T_BC_M']
+
+
+def camera_pose_in_model(rotation, translation):
+    """Convert validated optical-to-body FRD extrinsics to the Gazebo model frame."""
+    camera_rotation = mm(mm(FRD_TO_FLU, rotation), transpose(OPTICAL_TO_SENSOR))
+    camera_offset = mv(FRD_TO_FLU, translation)
+    camera_position = tuple(BASE_IN_MODEL[i]+camera_offset[i] for i in range(3))
+    return camera_position, camera_rotation
+
+
 def model_elements(px4, model_path=None):
     models = Path(px4)/'Tools/simulation/gz/models'
     tree = ET.parse(model_path or models/'x500_mono_cam_down/model.sdf')
@@ -126,9 +142,8 @@ def read_camera_mount(px4, rotation, translation, model_path=None):
 def build_camera_mount(px4, rotation, translation, output, model_path=None):
     rotation, translation = validate_extrinsics(rotation, translation)
     tree, include, joint = model_elements(px4, model_path)
-    camera_rotation = mm(mm(FRD_TO_FLU, rotation), transpose(OPTICAL_TO_SENSOR))
-    camera_offset = mv(FRD_TO_FLU, translation)
-    camera_position = tuple(BASE_IN_MODEL[i]+camera_offset[i] for i in range(3))
+    camera_position, camera_rotation = camera_pose_in_model(rotation, translation)
+    camera_offset = tuple(camera_position[i]-BASE_IN_MODEL[i] for i in range(3))
     angles = rpy_rotation(camera_rotation)
     for parent, values, reference in ((include, camera_position+angles, None),
                                       (joint, camera_offset+angles, 'base_link')):
@@ -153,15 +168,13 @@ def build_camera_mount(px4, rotation, translation, output, model_path=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--px4-dir', default='/home/hhkqwq/PX4-Autopilot')
-    parser.add_argument('--algorithm-dir', default=str(Path(__file__).resolve().parents[2]/'PnP'))
+    parser.add_argument('--algorithm-dir', default=str(DEFAULT_ALGORITHM_DIR))
     parser.add_argument('--output')
     options, _ = parser.parse_known_args()
-    config = runpy.run_path(str(Path(options.algorithm_dir)/'config.py'))
-    if not config.get('EXTRINSICS_CONFIRMED'):
-        raise ValueError('Original OpenMV extrinsics are not confirmed')
+    rotation, translation = load_camera_extrinsics(options.algorithm_dir)
     output = options.output or str(Path(options.px4_dir)/'Tools/simulation/gz/models/x500_mono_cam_down/model.sdf')
-    build_camera_mount(options.px4_dir, config['R_BC'], config['T_BC_M'], output)
-    print(f'Camera mount matches original OpenMV configuration: T_BC_M={config["T_BC_M"]}; R_BC={config["R_BC"]}')
+    build_camera_mount(options.px4_dir, rotation, translation, output)
+    print(f'Camera mount matches original OpenMV configuration: T_BC_M={translation}; R_BC={rotation}')
 
 
 if __name__ == '__main__':

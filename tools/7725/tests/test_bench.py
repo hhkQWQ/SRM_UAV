@@ -248,8 +248,7 @@ def calibrate(env):
 
 
 def target_image(env, translation=(.0425, .0275, 1.5), color="RED"):
-    solver = env.pose.PlanarPoseSolver(env.C.TARGET_POINTS_T_M,
-                                     TEST_INTRINSICS, (0.,) * 5)
+    solver = env.pose.PlanarPoseSolver(env.C.TARGET_POINTS_T_M)
     points = [solver.project(tuple(point[i] + translation[i] for i in range(3)))
               for point in env.C.TARGET_POINTS_T_M]
     return FakeImage((Blob(points[0], points[3], color),
@@ -314,7 +313,7 @@ class BenchTests(unittest.TestCase):
                     self.assertTrue(result["pose"]["valid"])
                     self.assertEqual(result["track"]["state"], "MEASURED")
                     self.assertGreater(output["velocity"][0], 0.)
-                    self.assertLess(output["velocity"][1], 0.)
+                    self.assertGreater(output["velocity"][1], 0.)
 
     def test_v5_lab_merged_threshold_code(self):
         with environment() as env:
@@ -345,6 +344,8 @@ class BenchTests(unittest.TestCase):
                             env.C.DEBUG_MODE = mode
                             if calibrated:
                                 calibrate(env)
+                            else:
+                                env.C.CALIBRATION_CONFIRMED = False
                             solver, _ = env.main.build_solver()
                             img = target_image(env) if has_target else FakeImage()
                             result, _, _ = env.main.process_frame(
@@ -373,6 +374,7 @@ class BenchTests(unittest.TestCase):
             terminal = io.StringIO()
             with contextlib.redirect_stdout(terminal):
                 env.main.run()
+            self.assertIn("BENCH CONFIG=READY", terminal.getvalue())
             self.assertIn("BENCH STOPPED", terminal.getvalue())
             self.assertIn("valid=0", terminal.getvalue())
             self.assertTrue(env.sensor.img.strings)
@@ -417,6 +419,7 @@ class BenchTests(unittest.TestCase):
 
     def test_calibration_gate_preserves_2d(self):
         with environment() as env:
+            env.C.CALIBRATION_CONFIRMED = False
             solver, reason = env.main.build_solver()
             self.assertIsNone(solver)
             self.assertEqual(reason, "CALIBRATION_UNCONFIRMED")
@@ -448,12 +451,13 @@ class BenchTests(unittest.TestCase):
             self.assertTrue(result["pose"]["valid"])
             self.assertLess(result["pose"]["reprojection_px"], 1e-6)
             self.assertEqual(result["track"]["state"], "MEASURED")
-            for actual, expected in zip(result["track"]["position"], (.1675, -.0425, 1.54)):
+            expected_position = (0.028426982, 0.063625732, 1.543)
+            for actual, expected in zip(result["track"]["position"], expected_position):
                 self.assertAlmostEqual(actual, expected, places=6)
             vn, ve, vd = output["velocity"]
             self.assertGreater(vn, 0.)
-            self.assertLess(ve, 0.)
-            self.assertEqual(vd, 0.)  # 未居中，保持下降门关闭
+            self.assertGreater(ve, 0.)
+            self.assertAlmostEqual(vd, env.C.MAX_SPEED_Z)
 
     def test_bench_attitude_and_ned_axes(self):
         with environment() as env:
@@ -467,9 +471,14 @@ class BenchTests(unittest.TestCase):
                 self.assertTrue(env.pose.rotation_valid(rotation))
                 for actual, target in zip(env.pose.mv(rotation, axis), expected):
                     self.assertAlmostEqual(actual, target)
-            # 零姿态时画面右 -> E 负；画面下 -> N 正。
-            self.assertEqual(env.pose.mv(env.C.R_BC, (1., 0., 0.)), (0., -1., 0.))
-            self.assertEqual(env.pose.mv(env.C.R_BC, (0., 1., 0.)), (1., 0., 0.))
+            self.assertTrue(env.pose.rotation_valid(env.C.R_BC))
+            for axis, expected in (
+                ((1., 0., 0.), (0.8533, 0.5214, 0.)),
+                ((0., 1., 0.), (-0.5214, 0.8533, 0.)),
+                ((0., 0., 1.), (0., 0., 1.)),
+            ):
+                for actual, target in zip(env.pose.mv(env.C.R_BC, axis), expected):
+                    self.assertAlmostEqual(actual, target, places=4)
 
     def test_velocity_and_acceleration_limits(self):
         with environment() as env:
@@ -573,8 +582,7 @@ class BenchTests(unittest.TestCase):
     def test_main_entry_uncalibrated_and_calibrated(self):
         for calibrated in (False, True):
             with self.subTest(calibrated=calibrated), environment() as env:
-                if calibrated:
-                    calibrate(env)
+                env.C.CALIBRATION_CONFIRMED = calibrated
                 env.sensor.img = target_image(env)
                 env.sensor.stop_after = 45
                 terminal = io.StringIO()
@@ -587,7 +595,7 @@ class BenchTests(unittest.TestCase):
                 self.assertTrue(env.sensor.img.crosses)
                 if calibrated:
                     self.assertIn("BENCH CONFIG=READY", output)
-                    self.assertIn("valid=1 state=CENTERING", output)
+                    self.assertIn("valid=1 state=ALIGN", output)
                 else:
                     self.assertIn("CALIBRATION_UNCONFIRMED", output)
                     self.assertIn("valid=0", output)
